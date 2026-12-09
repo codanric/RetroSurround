@@ -79,6 +79,21 @@ public:
         resetButton.onClick = [this] { resetToDefaults(); };
         addAndMakeVisible(resetButton);
 
+        fftLabel.setText("FFT SIZE", juce::dontSendNotification);
+        fftLabel.setFont(retroMonoFont(11.0f));
+        fftLabel.setJustificationType(juce::Justification::centredRight);
+        addAndMakeVisible(fftLabel);
+        fftCombo.addItem("1024 (LOW LATENCY, GAMES)", 1);
+        fftCombo.addItem("2048", 2);
+        fftCombo.addItem("4096 (AS FOOBAR2000)", 3);
+        fftCombo.setTooltip("Larger sizes give cleaner surrounds with more delay");
+        fftCombo.setSelectedId(proc.fftSize->getIndex() + 1, juce::dontSendNotification);
+        fftCombo.onChange = [this] {
+            const int idx = fftCombo.getSelectedId() - 1;
+            if (idx >= 0) proc.fftSize->setValueNotifyingHost(proc.fftSize->convertTo0to1(float(idx)));
+        };
+        addAndMakeVisible(fftCombo);
+
         legacyLabel.setText("LEGACY XFORM (NO FOCUS CTRL)", juce::dontSendNotification);
         legacyLabel.setFont(retroMonoFont(11.0f));
         addAndMakeVisible(legacyLabel);
@@ -114,6 +129,32 @@ public:
         bassRedirToggle.onClick = [this] { *proc.bassRedirection = bassRedirToggle.getToggleState(); };
         addAndMakeVisible(bassRedirToggle);
 
+        autoLabel.setText("AUTO: KEEP REAL SURROUND", juce::dontSendNotification);
+        autoLabel.setFont(retroMonoFont(11.0f));
+        autoLabel.setJustificationType(juce::Justification::centredRight);
+        addAndMakeVisible(autoLabel);
+        autoToggle.setTooltip("Multichannel input with sound outside the front pair passes through unchanged; "
+                              "stereo (silent extra channels) is decoded. Use with Equalizer APO's pre-mix stage.");
+        autoToggle.setToggleState(proc.autoSurround->get(), juce::dontSendNotification);
+        autoToggle.onClick = [this] { proc.autoSurround->setValueNotifyingHost(autoToggle.getToggleState() ? 1.0f : 0.0f); };
+        addAndMakeVisible(autoToggle);
+
+        holdLabel.setText("AUTO HOLD", juce::dontSendNotification);
+        holdLabel.setFont(retroMonoFont(11.0f));
+        holdLabel.setJustificationType(juce::Justification::centredRight);
+        addAndMakeVisible(holdLabel);
+        holdCombo.addItem("2 S (MUSIC, VIDEO)", 1);
+        holdCombo.addItem("WHOLE STREAM (GAMES)", 2);
+        holdCombo.setTooltip("2 s: decodes again 2 s after the surround channels go quiet. "
+                             "Whole stream: once an app plays real surround, it stays untouched and without "
+                             "the decoder's delay until the app has been silent for 10 s.");
+        holdCombo.setSelectedId(proc.autoHold->getIndex() + 1, juce::dontSendNotification);
+        holdCombo.onChange = [this] {
+            const int idx = holdCombo.getSelectedId() - 1;
+            if (idx >= 0) proc.autoHold->setValueNotifyingHost(proc.autoHold->convertTo0to1(float(idx)));
+        };
+        addAndMakeVisible(holdCombo);
+
         updateSetupLabel();
         startTimerHz(2);
     }
@@ -138,7 +179,12 @@ public:
         area.removeFromTop(8);
         setupCombo.setBounds(row(28));
         area.removeFromTop(8);
-        { auto r = row(26); resetButton.setBounds(r.removeFromLeft(80)); }
+        {
+            auto r = row(26);
+            resetButton.setBounds(r.removeFromLeft(80));
+            fftCombo.setBounds(r.removeFromRight(230));
+            fftLabel.setBounds(r.removeFromRight(90).withTrimmedRight(8));
+        }
         area.removeFromTop(6);
         { auto r = row(24); legacyLabel.setBounds(r.removeFromLeft(230)); legacyToggle.setBounds(r); }
         area.removeFromTop(6);
@@ -155,7 +201,18 @@ public:
         layout(highCutoffLabel, highCutoffSlider, highCutoffValue, highCutoffMin, highCutoffMax);
 
         area.removeFromTop(4);
-        { auto r = row(28); bassRedirLabel.setBounds(r.removeFromLeft(160)); bassRedirToggle.setBounds(r); }
+        {
+            auto r = row(28);
+            bassRedirLabel.setBounds(r.removeFromLeft(160));
+            bassRedirToggle.setBounds(r.removeFromLeft(40));
+            autoToggle.setBounds(r.removeFromRight(40));
+            autoLabel.setBounds(r.withTrimmedRight(4));
+        }
+        {
+            auto r = row(28);
+            holdCombo.setBounds(r.removeFromRight(230));
+            holdLabel.setBounds(r.withTrimmedRight(8));
+        }
     }
 
     void paint(juce::Graphics& g) override
@@ -240,6 +297,7 @@ private:
         // "reset" which skips two visible controls isn't really a full
         // reset.
         resetParam(proc.legacyTransform);
+        resetParam(proc.fftSize);
         for (auto pair : { std::pair<juce::Slider*, juce::AudioParameterFloat*>{&centerImageSlider, proc.centerImage},
                            {&frontSepSlider, proc.frontSeparation}, {&rearSepSlider, proc.rearSeparation},
                            {&rearCoherenceSlider, proc.rearCoherence},
@@ -266,8 +324,27 @@ private:
         }
         if (setupCombo.getSelectedId() != wantId)
             setupCombo.setSelectedId(wantId, juce::dontSendNotification);
+        if (fftCombo.getSelectedId() != proc.fftSize->getIndex() + 1)
+            fftCombo.setSelectedId(proc.fftSize->getIndex() + 1, juce::dontSendNotification);
 
-        channelBadge.setText(juce::String(int(proc.getNumOutputChannels())) + "CH", juce::dontSendNotification);
+        // 2.1/4.1 on a larger output show both: "5CH / 6" = 5 decoded
+        // channels on a 6-channel output whose other speakers stay silent.
+        const int used = int(proc.getNumOutputChannels()), bus = proc.getOutputBusChannels();
+        // In Auto mode: "PASS" while real surround input plays unchanged.
+        // "STEREO IN" when the host gives only two input channels, so Auto
+        // has nothing to detect.
+        juce::String autoState;
+        if (proc.autoSurround->get())
+            autoState = proc.getInputBusChannels() <= 2 ? "  STEREO IN"
+                      : proc.isLocked() ? "  LOCKED" : proc.isPassingThrough() ? "  PASS" : "  UPMIX";
+        channelBadge.setText(juce::String(used) + "CH" + (bus > used ? " / " + juce::String(bus) : juce::String()) + autoState,
+                             juce::dontSendNotification);
+        if (autoToggle.getToggleState() != proc.autoSurround->get())
+            autoToggle.setToggleState(proc.autoSurround->get(), juce::dontSendNotification);
+        if (holdCombo.getSelectedId() != proc.autoHold->getIndex() + 1)
+            holdCombo.setSelectedId(proc.autoHold->getIndex() + 1, juce::dontSendNotification);
+        holdLabel.setEnabled(proc.autoSurround->get());
+        holdCombo.setEnabled(proc.autoSurround->get());
         bool show5point1Toggle = (current == cs_5point1 || current == cs_legacy);
         legacyLabel.setVisible(show5point1Toggle);
         legacyToggle.setVisible(show5point1Toggle);
@@ -281,6 +358,8 @@ private:
     juce::Label titleLabel, channelBadge;
     juce::ComboBox setupCombo;
     juce::TextButton resetButton;
+    juce::Label fftLabel;
+    juce::ComboBox fftCombo;
     juce::Label legacyLabel;
     juce::ToggleButton legacyToggle;
 
@@ -295,6 +374,10 @@ private:
                 wrapMin, wrapMax, shiftMin, shiftMax, depthMin, depthMax, focusMin, focusMax,
                 lowCutoffMin, lowCutoffMax, highCutoffMin, highCutoffMax; // last two stay empty/unused text -- Hz is already self-explanatory
     juce::ToggleButton bassRedirToggle;
+    juce::Label autoLabel;
+    juce::ToggleButton autoToggle;
+    juce::Label holdLabel;
+    juce::ComboBox holdCombo;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(RetroSurroundEditor)
 };
