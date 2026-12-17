@@ -42,6 +42,7 @@
 #include <memory>
 #include <algorithm>
 #include <numeric>
+#include <cstddef>
 
 class FreeSurroundAdapter {
 public:
@@ -116,8 +117,22 @@ public:
 
         size_t reserveFrames = size_t(std::max(hostBlockSize, int(internalBlockSize_)));
         queue_.assign(numChannels_, std::vector<float>());
-        for (auto& q : queue_) q.reserve(reserveFrames * 2);
+        for (auto& q : queue_) q.reserve(reserveFrames * 3);
+
+        // The decoder delivers whole blocks of internalBlockSize_ frames, so
+        // with host blocks that do not divide it (480 at 48 kHz) the output
+        // queue used to run dry a few times after a start, and every time
+        // it inserted a short gap of silence (an audible click) until the
+        // delay settled. Starting with this many silent frames queued keeps
+        // it from running dry at all for a fixed host block size.
+        const unsigned host = unsigned(std::max(hostBlockSize, 1));
+        primeFrames_ = internalBlockSize_ - std::gcd(internalBlockSize_, host);
+        primeQueue();
     }
+
+    // Total delay of the output against the input, in frames: the decoder's
+    // half-block overlap plus the silent frames the queue starts with.
+    int latencySamples() const { return int(internalBlockSize_ / 2 + primeFrames_); }
 
     unsigned numChannels() const { return numChannels_; }
     channel_id channelAt(unsigned i) const { return i < channelIds_.size() ? channelIds_[i] : ci_none; }
@@ -213,7 +228,7 @@ public:
         dec_->flush();
         leftoverL_.clear();
         leftoverR_.clear();
-        for (auto& q : queue_) q.clear();
+        primeQueue();
         sumCrossover_.lp1.reset(); sumCrossover_.lp2.reset();
         sumCrossover_.hp1.reset(); sumCrossover_.hp2.reset();
         for (auto& x : mainCrossovers_) {
@@ -222,6 +237,9 @@ public:
     }
 
 private:
+    void primeQueue() {
+        for (auto& q : queue_) q.assign(primeFrames_, 0.0f);
+    }
     void updateCrossoverDesign() {
         sumCrossover_.design(highCutoffHz_, sampleRate_);
         for (auto& x : mainCrossovers_) x.design(highCutoffHz_, sampleRate_);
@@ -229,6 +247,7 @@ private:
     std::unique_ptr<freesurround_decoder> dec_;
     channel_setup setup_ = cs_5point1;
     unsigned internalBlockSize_ = 512;
+    unsigned primeFrames_ = 0;
     unsigned numChannels_ = 0;
     std::vector<channel_id> channelIds_;
     std::vector<unsigned> remap_;

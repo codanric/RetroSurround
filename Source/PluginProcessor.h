@@ -30,6 +30,7 @@
 #include "juce_channel_sets.h"
 #include <vector>
 #include <cmath>
+#include <atomic>
 
 // The channel_setup options this plugin exposes as distinct output bus
 // layouts (Tier 1 -- see juce_channel_sets.h for scope rationale).
@@ -70,7 +71,18 @@ public:
             "rearCoherence", "Rear Coherence", 0.0f, 1.0f, 0.0f));
         addParameter(legacyTransform = new juce::AudioParameterBool(
             "legacyTransform", "5.1: Use Legacy Transform", false));
+        // Added last so existing parameter indices keep their meaning.
+        addParameter(fftSize = new juce::AudioParameterChoice(
+            "fftSize", "FFT Size", juce::StringArray{ "1024", "2048", "4096" }, kDefaultFftChoice));
+        addParameter(autoSurround = new juce::AudioParameterBool(
+            "autoSurround", "Auto: Keep Real Surround", false));
+        addParameter(autoHold = new juce::AudioParameterChoice(
+            "autoHold", "Auto: Hold Surround", juce::StringArray{ "2 s", "Whole stream" }, 0));
     }
+
+    // Index into the "FFT Size" choices; 4096 is what the foobar2000
+    // FreeSurround component uses.
+    static constexpr int kDefaultFftChoice = 2;
 
     // --- Bus layout: stereo in, paired with any of the Tier 1 output
     // configurations. The host negotiates which one based on the track's
@@ -88,19 +100,28 @@ public:
     // what a given channel_setup nominally uses, but the count-based match
     // combined with detectNegotiatedSetup()'s identity-based channel
     // mapping still produces a musically-correct result.
+    //
+    // The input is stereo, or as many channels as the output: Auto mode
+    // needs the whole multichannel stream to tell real surround content
+    // from stereo in a multichannel stream (browsers open their streams
+    // with the device's channel count and leave the extra channels silent).
+    // Only the first two input channels are decoded either way.
     bool isBusesLayoutSupported(const BusesLayout& layouts) const override
     {
-        if (layouts.getMainInputChannelSet() != juce::AudioChannelSet::stereo())
-            return false;
         int n = layouts.getMainOutputChannelSet().size();
-        return n == 3 || n == 5 || n == 6 || n == 7 || n == 8;
+        if (!(n == 3 || n == 5 || n == 6 || n == 7 || n == 8))
+            return false;
+        const auto in = layouts.getMainInputChannelSet();
+        return in == juce::AudioChannelSet::stereo() || in.size() == n;
     }
 
     void prepareToPlay(double sampleRate, int samplesPerBlock) override
     {
         lastSampleRate = sampleRate;
         lastBlockSize = samplesPerBlock;
-        rebuildForSetup(detectNegotiatedSetup(), sampleRate, samplesPerBlock);
+        currentSetup = detectNegotiatedSetup();
+        preferredSetup = currentSetup;
+        rebuildForSetup(currentSetup, sampleRate, samplesPerBlock);
     }
 
     // Actively requests a channel configuration change, rather than just
@@ -113,10 +134,34 @@ public:
     // don't. Returns false if the host rejects the new layout outright.
     bool requestChannelSetup(channel_setup newSetup)
     {
+        // A smaller setup on a bus that already has all of its speakers
+        // (4.1 or 2.1 on the device's 5.1/7.1) keeps that bus: the setup
+        // decodes into its own speakers and the others stay silent. Hosts
+        // that place plug-in outputs on device channels by index (older
+        // Equalizer APO versions, many DAWs) then still put every channel
+        // on the right speaker. With a 5-channel 4.1 bus they put LFE in
+        // the center and the right surround in the rear left, and left the
+        // rear right silent.
+        if (busCarriesSetup(getBus(false, 0)->getCurrentLayout(), newSetup)) {
+            preferredSetup = newSetup;
+            rebuildForSetup(newSetup, lastSampleRate, lastBlockSize);
+            updateHostDisplay();
+            return true;
+        }
         auto layout = getBusesLayout();
         layout.outputBuses.getReference(0) = buildChannelSetFor(newSetup);
         if (!checkBusesLayoutSupported(layout)) return false;
         if (!setBusesLayout(layout)) return false;
+        // Some hosts accept a channel count but substitute their own
+        // channel set. A named RetroSurround layout must only be reported
+        // as selected when the exact speaker arrangement was accepted.
+        if (getBus(false, 0)->getCurrentLayout() != buildChannelSetFor(newSetup)) {
+            currentSetup = detectNegotiatedSetup();
+            preferredSetup = currentSetup;
+            rebuildForSetup(currentSetup, lastSampleRate, lastBlockSize);
+            return false;
+        }
+        preferredSetup = newSetup;
         rebuildForSetup(newSetup, lastSampleRate, lastBlockSize);
         updateHostDisplay();
         return true;
@@ -157,7 +202,7 @@ public:
         // allocates and does real work), while still guaranteeing
         // processBlock() on the audio thread never sees a half-updated or
         // concurrently-destroyed adapter.
-        unsigned newInternalBlockSize = computeInternalBlockSize(sampleRate);
+        unsigned newInternalBlockSize = computeInternalBlockSize(sampleRate, fftSize->getIndex(), samplesPerBlock);
         auto newAdapter = std::make_unique<FreeSurroundAdapter>(samplesPerBlock, setup, newInternalBlockSize);
         newAdapter->setSampleRate(sampleRate);
         newAdapter->setCenterImage(centerImage->get());
@@ -172,6 +217,7 @@ public:
         newAdapter->setBassRedirection(bassRedirection->get());
         newAdapter->setRearCoherence(rearCoherence->get());
 
+        const int newLatency = newAdapter->latencySamples();
         unsigned newNumOutputChannels = newAdapter->numChannels();
         std::vector<std::vector<float>> newScratchOut(newNumOutputChannels, std::vector<float>(size_t(samplesPerBlock), 0.0f));
 
@@ -192,15 +238,31 @@ public:
         // reasonable assumption when identity can't be determined, and
         // far safer than silently duplicating Front Left onto every
         // unmatched channel.
+        // A bus channel with a known speaker type that this setup does not
+        // produce (the center of a 5.1 bus carrying 4.1) stays silent.
         auto layout = getBus(false, 0)->getCurrentLayout();
-        std::vector<unsigned> newBufferToAdapterChannel(newNumOutputChannels, 0);
-        for (unsigned j = 0; j < newNumOutputChannels; j++) {
-            auto wantedType = layout.getTypeOfChannel(int(j));
+        const bool padded = busCarriesSetup(layout, setup);
+        const unsigned busChannels = unsigned(juce::jmax(layout.size(), int(newNumOutputChannels)));
+        std::vector<int> newBufferToAdapterChannel(busChannels, -1);
+        for (unsigned j = 0; j < busChannels; j++) {
+            auto wantedType = busSpeaker(layout, layout.getTypeOfChannel(int(j)));
             int found = -1;
             for (unsigned k = 0; k < newNumOutputChannels; k++) {
                 if (juceChannelTypeFor(newAdapter->channelAt(k)) == wantedType) { found = int(k); break; }
             }
-            newBufferToAdapterChannel[j] = (found >= 0) ? unsigned(found) : j;
+            if (found < 0 && !(padded && isKnownSpeaker(wantedType)) && j < newNumOutputChannels) found = int(j);
+            newBufferToAdapterChannel[j] = found;
+        }
+
+        // Auto mode passes each input channel to the output channel of the
+        // same speaker (by position when the type is unknown).
+        const auto inLayout = getBus(true, 0)->getCurrentLayout();
+        const int inChannels = inLayout.size();
+        std::vector<int> newPassMap(size_t(layout.size()), -1);
+        for (int j = 0; j < layout.size(); j++) {
+            int src = inLayout.getChannelIndexForType(layout.getTypeOfChannel(j));
+            if (src < 0 && j < inChannels) src = j;
+            newPassMap[size_t(j)] = src;
         }
 
         {
@@ -214,7 +276,81 @@ public:
             scratchOut = std::move(newScratchOut);
             scratchOutPtrs.assign(numOutputChannels, nullptr);
             bufferToAdapterChannel = std::move(newBufferToAdapterChannel);
+            passMap = std::move(newPassMap);
+            resetPassThrough(inChannels, newLatency, samplesPerBlock);
         }
+        setLatencySamples(newLatency);
+    }
+
+    // Auto mode: the multichannel input, delayed by the decoder's latency
+    // so both paths stay aligned and switching between them only fades.
+    // The delay line is one sample longer than the delay: each sample is
+    // written before the sample `delay` frames older is read back.
+    void resetPassThrough(int inChannels, int delay, int hostBlock)
+    {
+        passDelay = juce::jmax(0, delay);
+        passRing.assign(size_t(juce::jmax(0, inChannels)), std::vector<float>(size_t(passDelay) + 1, 0.0f));
+        passOut.assign(passRing.size(), std::vector<float>(size_t(juce::jmax(1, hostBlock)), 0.0f));
+        directOut.assign(passRing.size(), std::vector<float>(size_t(juce::jmax(1, hostBlock)), 0.0f));
+        passWrite = 0;
+        surroundHold = 0;
+        passGain = 0.0f;
+        directGain = 0.0f;
+        locked = false;
+        silentRun = 0;
+        passingThrough = false;
+        lockedThrough = false;
+    }
+
+    // Any sample above about -100 dBFS outside the front pair counts as
+    // surround content. Exact silence is what Windows and browsers put in
+    // the extra channels of a stereo source; the margin tolerates dither.
+    static constexpr float kSurroundThreshold = 1.0e-5f;
+    static constexpr double kSurroundHoldSeconds = 2.0;
+    static constexpr double kFadeSeconds = 0.02;
+    // "Whole stream" hold: a stream that has carried real surround once
+    // (a game, a movie) stays passed through until all its channels have
+    // been silent this long, which is when the app has stopped playing.
+    static constexpr double kReleaseSilenceSeconds = 10.0;
+
+    // Fades the delayed input in while surround content is present (and
+    // out again after it has been gone for kSurroundHoldSeconds), mixing
+    // it with the decoded output already in `buffer`.
+    //
+    // A locked stream ("Whole stream" hold) then also drops the decoder's
+    // delay: once the delayed input has fully replaced the decoded output,
+    // it crossfades to the undelayed input. That skips the delay's worth
+    // of audio once, at the start of the stream's surround, and from then
+    // on the real surround plays without the decoder's latency.
+    void applyAutoSurround(juce::AudioBuffer<float>& buffer, int numSamples)
+    {
+        const int inChannels = int(passRing.size());
+        const int fadeSamples = juce::jmax(1, int(lastSampleRate * kFadeSeconds));
+        const bool enabled = autoSurround->get();
+        const bool target = enabled && (locked || surroundHold > 0);
+        const bool direct = enabled && locked;
+        if (!target && passGain <= 0.0f && directGain <= 0.0f) { passingThrough = false; lockedThrough = false; return; }
+        const float step = 1.0f / float(fadeSamples);
+        float g = passGain, d = directGain;
+        for (int i = 0; i < numSamples; i++) {
+            g = target ? juce::jmin(1.0f, g + step) : juce::jmax(0.0f, g - step);
+            // The undelayed path only fades in over a fully passed-through
+            // output, so the decoded signal is never mixed with it.
+            d = (direct && g >= 1.0f) ? juce::jmin(1.0f, d + step) : (direct ? d : juce::jmax(0.0f, d - step));
+            for (int c = 0; c < buffer.getNumChannels(); c++) {
+                const int src = size_t(c) < passMap.size() ? passMap[size_t(c)] : -1;
+                const bool valid = src >= 0 && src < inChannels;
+                const float delayed = valid ? passOut[size_t(src)][size_t(i)] : 0.0f;
+                const float now = valid ? directOut[size_t(src)][size_t(i)] : 0.0f;
+                const float pass = delayed * (1.0f - d) + now * d;
+                float* out = buffer.getWritePointer(c);
+                out[i] = out[i] * (1.0f - g) + pass * g;
+            }
+        }
+        passGain = g;
+        directGain = d;
+        passingThrough = target;
+        lockedThrough = direct;
     }
 
     public:
@@ -251,15 +387,74 @@ public:
         // transform) -- cheap, and only actually rebuilds when the
         // setting has changed since the last block.
         bool wantLegacy = legacyTransform->get();
+        bool needRebuild = false;
         if (currentSetup == cs_5point1 || currentSetup == cs_legacy) {
             channel_setup wanted = wantLegacy ? cs_legacy : cs_5point1;
             if (wanted != currentSetup) {
                 currentSetup = wanted;
-                adapter->rebuild(currentSetup, internalBlockSize, numSamples);
+                needRebuild = true;
             }
+        }
+        // Same for a new FFT size: the channels stay the same, only the
+        // decoder is rebuilt (with a short gap while it fills again).
+        const unsigned wantedBlockSize = computeInternalBlockSize(lastSampleRate, fftSize->getIndex(), lastBlockSize);
+        if (wantedBlockSize != internalBlockSize) {
+            internalBlockSize = wantedBlockSize;
+            needRebuild = true;
+        }
+        if (needRebuild) {
+            adapter->rebuild(currentSetup, internalBlockSize, numSamples);
+            adapter->setSampleRate(lastSampleRate);
+            setLatencySamples(adapter->latencySamples());
+            resetPassThrough(int(passRing.size()), adapter->latencySamples(), numSamples);
         }
 
         applyAllParameters();
+
+        // Auto mode reads the whole input before the decoded output
+        // overwrites it. The look at the undelayed input gives the fade
+        // the decoder's latency as a head start: it ends before the first
+        // surround sample reaches the output.
+        const int inChannels = juce::jmin(int(passRing.size()), buffer.getNumChannels());
+        if (inChannels > 2) {
+            if (passOut.empty() || int(passOut[0].size()) < numSamples)
+                for (auto& v : passOut) v.assign(size_t(numSamples), 0.0f);
+            if (directOut.size() != passOut.size() || directOut.empty() || int(directOut[0].size()) < numSamples)
+                directOut.assign(passOut.size(), std::vector<float>(size_t(numSamples), 0.0f));
+            auto peak = [&](int c) {
+                const auto range = juce::FloatVectorOperations::findMinAndMax(buffer.getReadPointer(c), numSamples);
+                return juce::jmax(-range.getStart(), range.getEnd());
+            };
+            bool surround = false;
+            for (int c = 2; c < inChannels && !surround; c++) surround = peak(c) > kSurroundThreshold;
+            if (surround) surroundHold = juce::int64(lastSampleRate * kSurroundHoldSeconds);
+            else surroundHold = juce::jmax(juce::int64(0), surroundHold - numSamples);
+            if (autoHold->getIndex() == 1 && autoSurround->get()) {
+                if (surround) locked = true;
+                bool silent = !surround;
+                for (int c = 0; c < 2 && silent; c++) silent = peak(c) <= kSurroundThreshold;
+                silentRun = silent ? silentRun + numSamples : 0;
+                if (locked && silentRun >= juce::int64(lastSampleRate * kReleaseSilenceSeconds)) locked = false;
+            } else {
+                locked = false;
+                silentRun = 0;
+            }
+            for (int c = 0; c < inChannels; c++)
+                std::copy(buffer.getReadPointer(c), buffer.getReadPointer(c) + numSamples, directOut[size_t(c)].begin());
+            const size_t ringSize = size_t(passDelay) + 1;
+            for (int c = 0; c < inChannels; c++) {
+                const float* in = buffer.getReadPointer(c);
+                auto& ring = passRing[size_t(c)];
+                auto& out = passOut[size_t(c)];
+                size_t w = passWrite;
+                for (int i = 0; i < numSamples; i++) {
+                    ring[w] = in[i];
+                    out[size_t(i)] = ring[(w + 1) % ringSize]; // written passDelay samples ago
+                    w = (w + 1) % ringSize;
+                }
+            }
+            passWrite = (passWrite + size_t(numSamples)) % ringSize;
+        }
 
         const float* inL = buffer.getReadPointer(0);
         const float* inR = buffer.getReadPointer(1);
@@ -269,11 +464,16 @@ public:
         for (unsigned c = 0; c < numOutputChannels; c++) scratchOutPtrs[c] = scratchOut[c].data();
         adapter->process(scratchL.data(), scratchR.data(), numSamples, scratchOutPtrs.data());
 
-        int outChannels = juce::jmin(buffer.getNumChannels(), int(numOutputChannels));
-        for (int c = 0; c < outChannels; c++)
-            buffer.copyFrom(c, 0, scratchOut[bufferToAdapterChannel[size_t(c)]].data(), numSamples);
-        for (int c = outChannels; c < buffer.getNumChannels(); c++)
-            buffer.clear(c, 0, numSamples);
+        for (int c = 0; c < buffer.getNumChannels(); c++) {
+            const int source = size_t(c) < bufferToAdapterChannel.size() ? bufferToAdapterChannel[size_t(c)] : -1;
+            if (source >= 0 && source < int(numOutputChannels))
+                buffer.copyFrom(c, 0, scratchOut[size_t(source)].data(), numSamples);
+            else
+                buffer.clear(c, 0, numSamples);
+        }
+
+        if (inChannels > 2) applyAutoSurround(buffer, numSamples);
+        else { passingThrough = false; lockedThrough = false; }
     }
 
     // --- Boilerplate JUCE requires ---
@@ -288,7 +488,10 @@ public:
     void setCurrentProgram(int) override {}
     const juce::String getProgramName(int) override { return {}; }
     void changeProgramName(int, const juce::String&) override {}
-    // Serializes every parameter to a fixed, versioned binary layout.
+    // Serializes the selected speaker layout and every parameter to a
+    // versioned binary layout. The setup hint also covers hosts that
+    // preserve only a generic/discrete 8-channel bus instead of JUCE's
+    // exact speaker positions.
     // This was previously an empty stub -- meaning every parameter,
     // including Bass Redirection, silently reset to its constructor
     // default (off, for that one) any time the host destroyed and
@@ -300,7 +503,8 @@ public:
     void getStateInformation(juce::MemoryBlock& destData) override
     {
         juce::MemoryOutputStream stream(destData, true);
-        stream.writeInt(1); // format version, for future-proofing
+        stream.writeInt(2); // format version
+        stream.writeInt(int(currentSetup == cs_legacy ? cs_5point1 : currentSetup));
         stream.writeFloat(centerImage->get());
         stream.writeFloat(frontSeparation->get());
         stream.writeFloat(rearSeparation->get());
@@ -311,14 +515,26 @@ public:
         stream.writeFloat(lowCutoffHz->get());
         stream.writeFloat(highCutoffHz->get());
         stream.writeBool(bassRedirection->get());
+        stream.writeFloat(rearCoherence->get());
         stream.writeBool(legacyTransform->get());
+        // Appended to format 2: older versions stop reading before it.
+        stream.writeInt(fftSize->getIndex());
+        stream.writeBool(autoSurround->get());
+        stream.writeInt(autoHold->getIndex());
     }
 
     void setStateInformation(const void* data, int sizeInBytes) override
     {
         juce::MemoryInputStream stream(data, size_t(sizeInBytes), false);
         int version = stream.readInt();
-        if (version != 1) return; // unknown/corrupt state -- keep current values rather than guess
+        if (version != 1 && version != 2) return; // unknown/corrupt state -- keep current values rather than guess
+        if (version == 2) {
+            const auto setup = static_cast<channel_setup>(stream.readInt());
+            if (isSupportedSetup(setup)) {
+                preferredSetup = setup;
+                currentSetup = setup;
+            }
+        }
         *centerImage = stream.readFloat();
         *frontSeparation = stream.readFloat();
         *rearSeparation = stream.readFloat();
@@ -329,11 +545,28 @@ public:
         *lowCutoffHz = stream.readFloat();
         *highCutoffHz = stream.readFloat();
         *bassRedirection = stream.readBool();
+        if (version == 2) *rearCoherence = stream.readFloat();
         *legacyTransform = stream.readBool();
+        // States saved before the FFT Size parameter existed get the
+        // default (4096, as in foobar2000).
+        int fftChoice = kDefaultFftChoice;
+        if (stream.getNumBytesRemaining() >= 4) fftChoice = stream.readInt();
+        *fftSize = juce::jlimit(0, fftSize->choices.size() - 1, fftChoice);
+        *autoSurround = stream.getNumBytesRemaining() >= 1 ? stream.readBool() : false;
+        const int holdChoice = stream.getNumBytesRemaining() >= 4 ? stream.readInt() : 0;
+        *autoHold = juce::jlimit(0, autoHold->choices.size() - 1, holdChoice);
+        if (adapter && (int(numOutputChannels) == int(freesurround_decoder::num_channels(preferredSetup))
+                || busCarriesSetup(getBus(false, 0)->getCurrentLayout(), preferredSetup)))
+            rebuildForSetup(preferredSetup, lastSampleRate, lastBlockSize);
     }
 
     channel_setup getCurrentSetup() const { return currentSetup; }
     unsigned getNumOutputChannels() const { return numOutputChannels; }
+    int getOutputBusChannels() const { auto* bus = getBus(false, 0); return bus ? bus->getNumberOfChannels() : 0; }
+    int getInputBusChannels() const { auto* bus = getBus(true, 0); return bus ? bus->getNumberOfChannels() : 0; }
+    bool isPassingThrough() const { return passingThrough.load(); }
+    // True while a "Whole stream" hold plays the real surround undelayed.
+    bool isLocked() const { return lockedThrough.load(); }
 
     juce::AudioParameterFloat* centerImage;
     juce::AudioParameterFloat* frontSeparation;
@@ -347,45 +580,107 @@ public:
     juce::AudioParameterBool* bassRedirection;
     juce::AudioParameterFloat* rearCoherence;
     juce::AudioParameterBool* legacyTransform; // only meaningful when negotiated layout is 5.1's channel set
+    juce::AudioParameterChoice* fftSize;
+    juce::AudioParameterBool* autoSurround;
+    juce::AudioParameterChoice* autoHold;
 
 private:
-    // Rounds to a multiple of 32 for a clean block size. See the comment
-    // inside the function body for why this is 1024@48kHz, not the 128
-    // this was changed to (and now reverted from) during an earlier,
-    // flawed latency optimization.
-    static unsigned computeInternalBlockSize(double sampleRate)
+    // Rounds to a multiple of 32 for a clean block size. Never below 1024
+    // at 48 kHz: at 128 a 40 Hz tone showed about 12% sideband distortion,
+    // and even 768 still distorted at 20 Hz.
+    //
+    // The FFT Size parameter picks 1024, 2048 or 4096 frames at 44.1 and
+    // 48 kHz, scaled up at higher rates so each choice keeps the same
+    // frequency resolution. 1024 is the lowest-latency option (about 21 ms
+    // of FFT window), but its coarse frequency bins make the steering gains
+    // fluctuate more, which is audible mainly in the surrounds as a
+    // "low bitrate" quality next to foobar2000's FreeSurround component.
+    // That component always uses 4096, so 4096 is the default.
+    //
+    // For the low-latency choice the block is instead the multiple of the
+    // host block closest to that size (960 for Windows' 480-frame blocks at
+    // 48 kHz, 882 for 441 at 44.1 kHz). The output queue then needs only
+    // one host block of priming instead of almost a whole decoder block:
+    // the delay drops from about 31 ms to 20 ms, with practically the same
+    // frequency resolution.
+    static unsigned computeInternalBlockSize(double sampleRate, int fftChoice, int hostBlock)
     {
-    // CORRECTED: 128 was wrong. My earlier test for this only measured
-    // slow block-to-block envelope drift and concluded 128 was safe --
-    // it missed real, injected harmonic/sideband distortion within each
-    // block, which is what actually causes an audible "robotic"/buzzing
-    // quality. Properly tested with an actual FFT-based distortion
-    // measurement (comparing energy at the test tone's fundamental vs.
-    // nearby sideband energy that shouldn't exist for a pure tone): at
-    // N=128, a 40Hz tone shows ~12% sideband energy relative to its
-    // fundamental -- real, audible distortion, not a measurement
-    // artifact. That distortion doesn't fall to a clean level until
-    // N=1024, and even N=768 still fails at 20Hz specifically (~1.8%).
-    // 1024 is the ORIGINAL value from before this optimization was ever
-    // attempted -- it was correct all along; the "8x latency reduction"
-    // claimed earlier was real for the FFT-bin-based LFE constraint
-    // specifically, but not for the main spatial decode, which needed
-    // the same 1024 regardless.
-    double n = 1024.0 * sampleRate / 48000.0;
+        const double base = double(1024u << juce::jlimit(0, 2, fftChoice));
+        const double n = base * juce::jmax(1.0, sampleRate / 48000.0);
+        if (fftChoice == 0 && hostBlock >= 256 && hostBlock <= int(n)) {
+            const int multiple = juce::jmax(1, int(std::round(n / double(hostBlock))));
+            const int aligned = hostBlock * multiple;
+            if (aligned % 2 == 0 && aligned >= int(n * 0.85)) return unsigned(aligned);
+        }
         return (unsigned)(std::round(n / 32.0) * 32.0);
     }
 
     channel_setup detectNegotiatedSetup() const
     {
-        int n = getBus(false, 0)->getCurrentLayout().size();
+        const auto negotiated = getBus(false, 0)->getCurrentLayout();
+        if (busCarriesSetup(negotiated, preferredSetup)) return preferredSetup;
+        // These layouts can share a channel count while representing
+        // different physical speakers. Match exact speaker identities
+        // before falling back to a saved setup hint for generic host buses.
+        for (auto setup : kSupportedSetups)
+            if (negotiated == buildChannelSetFor(setup)) return setup;
+
+        int n = negotiated.size();
+        if (int(freesurround_decoder::num_channels(preferredSetup)) == n)
+            return preferredSetup;
         switch (n) {
             case 3: return cs_stereo;
             case 5: return cs_4point1;
             case 6: return legacyTransform->get() ? cs_legacy : cs_5point1;
             case 7: return cs_6point1;
-            case 8: return cs_7point1; // standard variant; panorama/tri-center need exact channel types a non-JUCE host may not present the same way, so count-based matching can't disambiguate them -- say the word if you need one of those specifically and we'll add a dedicated toggle
+            case 8: return cs_7point1;
             default: return cs_5point1; // shouldn't happen given isBusesLayoutSupported, but a safe fallback
         }
+    }
+
+    static bool isKnownSpeaker(juce::AudioChannelSet::ChannelType type)
+    {
+        for (unsigned bit = 1; bit < 31; bit++) // channel_id values are single bits
+            if (type != juce::AudioChannelSet::unknown && juceChannelTypeFor(channel_id(1u << bit)) == type) return true;
+        return false;
+    }
+
+    // True when the bus is larger than the setup and has every one of its
+    // speakers, so the setup can play on it with the extra speakers silent.
+    // Only 2.1 and 4.1: they leave out speakers that come before others in
+    // the Windows channel order, so a smaller bus of their own puts their
+    // channels on the wrong speakers in hosts that map by index. 5.1 and up
+    // keep choosing the bus by channel count (a 7.1 device still gets 7.1).
+    static bool busCarriesSetup(const juce::AudioChannelSet& bus, channel_setup setup)
+    {
+        if (setup != cs_stereo && setup != cs_4point1) return false;
+        const auto wanted = buildChannelSetFor(setup);
+        if (wanted.isDisabled() || bus.size() <= wanted.size()) return false;
+        for (int i = 0; i < wanted.size(); i++) {
+            bool present = false;
+            for (int j = 0; j < bus.size() && !present; j++)
+                present = busSpeaker(bus, bus.getTypeOfChannel(j)) == wanted.getTypeOfChannel(i);
+            if (!present) return false;
+        }
+        return true;
+    }
+
+    // JUCE names the rear pair of a VST3 7.1 bus (Ls Rs, Windows' back
+    // pair) "surround rear", and the decoder calls the same speakers
+    // "surround". Treat them as one when the bus has no plain surround pair.
+    static juce::AudioChannelSet::ChannelType busSpeaker(const juce::AudioChannelSet& bus, juce::AudioChannelSet::ChannelType type)
+    {
+        using CT = juce::AudioChannelSet::ChannelType;
+        if (type == CT::leftSurroundRear && bus.getChannelIndexForType(CT::leftSurround) < 0) return CT::leftSurround;
+        if (type == CT::rightSurroundRear && bus.getChannelIndexForType(CT::rightSurround) < 0) return CT::rightSurround;
+        return type;
+    }
+
+    static bool isSupportedSetup(channel_setup setup)
+    {
+        for (auto candidate : kSupportedSetups)
+            if (candidate == setup) return true;
+        return false;
     }
 
     void applyAllParameters()
@@ -407,14 +702,28 @@ private:
     juce::CriticalSection adapterLock;
     std::unique_ptr<FreeSurroundAdapter> adapter;
     channel_setup currentSetup = cs_5point1;
+    channel_setup preferredSetup = cs_5point1;
     unsigned numOutputChannels = 6;
-    unsigned internalBlockSize = 1024;
+    unsigned internalBlockSize = 4096;
     double lastSampleRate = 48000.0;
     int lastBlockSize = 512;
     std::vector<float> scratchL, scratchR;
     std::vector<std::vector<float>> scratchOut;
     std::vector<float*> scratchOutPtrs;
-    std::vector<unsigned> bufferToAdapterChannel;
+    std::vector<int> bufferToAdapterChannel; // per bus channel; -1 = silent
+
+    // Auto mode (see resetPassThrough()).
+    std::vector<int> passMap; // output channel -> input channel, -1 = none
+    std::vector<std::vector<float>> passRing, passOut, directOut;
+    size_t passWrite = 0;
+    int passDelay = 0;
+    juce::int64 surroundHold = 0;
+    float passGain = 0.0f;
+    float directGain = 0.0f;
+    bool locked = false;
+    juce::int64 silentRun = 0;
+    std::atomic<bool> passingThrough { false };
+    std::atomic<bool> lockedThrough { false };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(RetroSurroundProcessor)
 };
